@@ -101,6 +101,41 @@ def is_wsl() -> bool:
         return False
 
 
+def read_stdin_json() -> dict[str, Any]:
+    """Read the JSON object a hook host pipes to stdin, decoded as UTF-8.
+
+    A piped stdin is otherwise decoded with the locale code page (GBK on Chinese Windows),
+    which turns non-ASCII paths into mojibake or breaks the JSON outright.
+    """
+    stream = getattr(sys.stdin, "buffer", None)
+    if stream is None:
+        return {}
+    try:
+        text = stream.read().decode("utf-8-sig", errors="replace")
+        loaded = json.loads(text) if text.strip() else {}
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def query_windows_localappdata(cmd_exe: str) -> str | None:
+    """Ask cmd.exe (from inside WSL) for the Windows user's %LOCALAPPDATA%.
+
+    /u makes cmd.exe print UTF-16LE. Without it cmd.exe prints in the Windows code page
+    (GBK on Chinese Windows), which does not decode as UTF-8 once the user name is non-ASCII.
+    """
+    try:
+        raw = subprocess.check_output(
+            [cmd_exe, "/u", "/c", "echo", "%LOCALAPPDATA%"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = raw.decode("utf-16-le", errors="replace").strip()
+    return out if out and "%" not in out else None
+
+
 def detect_default_state_dir() -> Path:
     env_override = os.environ.get("AGY_MONITOR_STATE_DIR", "").strip()
     if env_override:
@@ -121,24 +156,18 @@ def detect_default_state_dir() -> Path:
         # Prefer probing Windows %LOCALAPPDATA% via cmd.exe once and caching it.
         cmd_exe = shutil.which("cmd.exe") or "/mnt/c/Windows/System32/cmd.exe"
         wslpath = shutil.which("wslpath")
-        if os.path.exists(cmd_exe) and wslpath:
+        win_local = query_windows_localappdata(cmd_exe) if os.path.exists(cmd_exe) and wslpath else None
+        if win_local:
             try:
-                out = subprocess.check_output(
-                    [cmd_exe, "/c", "echo", "%LOCALAPPDATA%"],
+                posix = subprocess.check_output(
+                    [wslpath, "-u", win_local],
                     stderr=subprocess.DEVNULL,
                     timeout=3,
                     text=True,
                 ).strip()
-                if out and "%" not in out:
-                    posix = subprocess.check_output(
-                        [wslpath, "-u", out],
-                        stderr=subprocess.DEVNULL,
-                        timeout=3,
-                        text=True,
-                    ).strip()
-                    if posix:
-                        resolved = Path(posix) / "AntigravityUsageMonitor"
-            except (OSError, subprocess.SubprocessError):
+                if posix:
+                    resolved = Path(posix) / "AntigravityUsageMonitor"
+            except (OSError, subprocess.SubprocessError, ValueError):
                 resolved = None
         if resolved is None:
             users_dir = Path("/mnt/c/Users")
@@ -798,16 +827,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     now_utc = parse_iso_utc(args.now) if args.now else None
-    payload: dict[str, Any] = {}
-    if args.event and not args.scan_only:
-        try:
-            raw = sys.stdin.read()
-            if raw.strip():
-                loaded = json.loads(raw)
-                if isinstance(loaded, dict):
-                    payload = loaded
-        except (OSError, ValueError):
-            payload = {}
+    payload: dict[str, Any] = read_stdin_json() if args.event and not args.scan_only else {}
 
     try:
         app_data_dir = Path(os.path.expanduser(args.app_data_dir)) if args.app_data_dir else detect_default_app_data_dir(payload)

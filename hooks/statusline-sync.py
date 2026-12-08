@@ -22,8 +22,20 @@ from collect import (
     detect_default_state_dir,
     format_iso_utc,
     parse_iso_utc,
+    read_stdin_json,
     write_dual_slot,
 )
+
+
+def write_stdout_utf8(text: str) -> None:
+    """Emit the status line as UTF-8, like the JSON it receives and like it already does under WSL,
+    instead of in the Windows code page (GBK on Chinese Windows)."""
+    stream = getattr(sys.stdout, "buffer", None)
+    if stream is not None:
+        stream.write(text.encode("utf-8"))
+        stream.flush()
+    elif sys.stdout is not None:
+        sys.stdout.write(text)
 
 
 def classify_quota_bucket(bucket_id: str) -> str | None:
@@ -133,14 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--now", help="Override current UTC timestamp (ISO8601) for testing")
     args = parser.parse_args(argv)
 
-    raw = sys.stdin.read()
-    try:
-        payload = json.loads(raw) if raw.strip() else {}
-    except ValueError:
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
-
+    payload = read_stdin_json()
     now_utc = parse_iso_utc(args.now) if args.now else None
     quota_doc = parse_statusline_quota(payload, now_utc=now_utc)
     if quota_doc is not None:
@@ -150,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             pass
 
-    sys.stdout.write(render_cli_line(payload, quota_doc) + "\n")
+    write_stdout_utf8(render_cli_line(payload, quota_doc) + "\n")
     return 0
 
 

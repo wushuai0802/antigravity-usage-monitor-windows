@@ -48,9 +48,16 @@ if (-not $SkipHooks) {
 
   if (-not $SkipWslHooks -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     $prevEap = $ErrorActionPreference
+    $prevOutputEncoding = $null
     try {
       # WSL prints a benign localhost-proxy notice on stderr under NAT mode; do not let PowerShell 5.1 treat stderr as fatal.
       $ErrorActionPreference = 'Continue'
+      # wsl.exe relays Linux stdout as UTF-8. Decode it as UTF-8 instead of the console code page (e.g. GBK),
+      # or a non-ASCII Windows user name turns the WSL paths below into mojibake.
+      try {
+        $prevOutputEncoding = [Console]::OutputEncoding
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+      } catch {}
       $wslCollectLines = @(& wsl.exe -e wslpath -u $winCollect 2>$null | Where-Object { $_ -and $_ -notmatch '^wsl:' })
       $wslCollect = if ($wslCollectLines.Count -gt 0) { [string]$wslCollectLines[0] } else { '' }
       $wslStateLines = @(& wsl.exe -e wslpath -u $StateRoot 2>$null | Where-Object { $_ -and $_ -notmatch '^wsl:' })
@@ -93,6 +100,7 @@ print('Updated WSL hooks:', hooks_path)
       Write-Warning "WSL hook setup skipped: $($_.Exception.Message)"
     } finally {
       $ErrorActionPreference = $prevEap
+      if ($prevOutputEncoding) { try { [Console]::OutputEncoding = $prevOutputEncoding } catch {} }
     }
   }
 }
