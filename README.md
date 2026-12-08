@@ -51,7 +51,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 | 缓存命中 | `cache_read_tokens ÷ (input_tokens + cache_read_tokens)`。 |
 | 上下文 | 当前会话最新一步 `input_tokens + cache_read_tokens` 占该模型上下文窗口的估算百分比。 |
 | 主控 / 子代理拆分 | 读取 `conversation_summaries.db` 的 `parent_conversation_id` 关联，分别统计主对话与派生子代理（Subagent / Swarm）的 Token 消耗。 |
-| `G XX% · C XX%` | Gemini 池与 Claude/第三方池的剩余配额百分比；按重置时间距今判断 `5h`（≤ 6h）或 `7d`（> 6h）窗口；过期未刷新时显示“已重置”。 |
+| `G XX% · C XX%` | Gemini 池与 Claude/第三方池的剩余配额百分比；`5h` / `7d` 窗口以界面标签为准，只有单窗口来源才按重置时间距今推断（≤ 6h 为 `5h`，> 6h 为 `7d`）；过期未刷新时显示“已重置”。 |
 
 ---
 

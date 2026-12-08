@@ -96,15 +96,24 @@ internal static class QuotaHistoryStore
         else st.BurnRate = ComputeBurnRate(GetSeries(all, pool + ":" + NormalizeWindow(st)), st, nowUtc);
     }
 
-    internal static bool IsBoundaryTransition(QuotaHistorySample prev, double nextPct, DateTime? nextResetUtc)
+    // Antigravity shows countdowns in their two largest units ("6 天 16 小时", "2 小时 43 分钟"), so a reset time read
+    // while a day or more is left is only known to the hour: two reads of the same reset can be up to an hour apart.
+    internal static double ResetReadSlackMinutes(DateTime readAtUtc, DateTime resetAtUtc)
+    {
+        return (resetAtUtc - readAtUtc).TotalDays >= 1.0 ? 60.0 : 0.0;
+    }
+
+    internal static bool IsBoundaryTransition(QuotaHistorySample prev, double nextPct, DateTime? nextResetUtc, DateTime? nextAtUtc = null)
     {
         if (prev == null) return true;
         // Remaining quota jumped upward -> new cycle reset or switched to another account.
         if (nextPct > prev.RemainingPct + 1.0) return true;
-        // Reset timestamp shifted significantly (> 18 min) -> switched account or new cycle.
+        // Reset timestamp shifted significantly (> 18 min beyond the countdown's precision) -> switched account or new cycle.
         if (prev.ResetAtUtc.HasValue && nextResetUtc.HasValue)
         {
-            if (Math.Abs((nextResetUtc.Value - prev.ResetAtUtc.Value).TotalMinutes) > 18.0) return true;
+            double slack = ResetReadSlackMinutes(prev.AtUtc, prev.ResetAtUtc.Value);
+            if (nextAtUtc.HasValue) slack = Math.Max(slack, ResetReadSlackMinutes(nextAtUtc.Value, nextResetUtc.Value));
+            if (Math.Abs((nextResetUtc.Value - prev.ResetAtUtc.Value).TotalMinutes) > 18.0 + slack) return true;
         }
         return false;
     }
@@ -186,7 +195,7 @@ internal static class QuotaHistoryStore
             all[key] = list;
         }
         QuotaHistorySample prev = list.Count > 0 ? list[list.Count - 1] : null;
-        bool boundary = IsBoundaryTransition(prev, st.RemainingPct, st.ResetAtUtc);
+        bool boundary = IsBoundaryTransition(prev, st.RemainingPct, st.ResetAtUtc, nowUtc);
         bool valueChanged = prev == null || Math.Abs(prev.RemainingPct - st.RemainingPct) >= 0.5;
         bool timeElapsed = prev == null || (nowUtc - prev.AtUtc).TotalMinutes >= 5.0;
         if (!boundary && !valueChanged && !timeElapsed) return false;
@@ -337,30 +346,35 @@ internal sealed class MilestoneTracker
     {
         var events = new List<MilestoneAlertEvent>();
         if (quota == null) return events;
-        CheckPool(quota.Gemini, "Gemini 池", events);
-        CheckPool(quota.Claude, "Claude / 第三方池", events);
+        DateTime readAtUtc = quota.UpdatedAtUtc > DateTime.MinValue ? quota.UpdatedAtUtc : DateTime.UtcNow;
+        CheckPool(quota.Gemini, "Gemini 池", readAtUtc, events);
+        CheckPool(quota.Claude, "Claude / 第三方池", readAtUtc, events);
         if (events.Count > 0) Save();
         return events;
     }
 
-    private void CheckPool(PoolQuotaState pool, string label, List<MilestoneAlertEvent> events)
+    private void CheckPool(PoolQuotaState pool, string label, DateTime readAtUtc, List<MilestoneAlertEvent> events)
     {
         if (pool == null) return;
-        if (pool.FiveHour != null) CheckWindow(pool.FiveHour, label, "5h", new[] { 10, 20 }, events);
-        else if (pool.WindowKind == "5h") CheckWindow(pool, label, "5h", new[] { 10, 20 }, events);
+        if (pool.FiveHour != null) CheckWindow(pool.FiveHour, label, "5h", new[] { 10, 20 }, readAtUtc, events);
+        else if (pool.WindowKind == "5h") CheckWindow(pool, label, "5h", new[] { 10, 20 }, readAtUtc, events);
 
-        if (pool.Weekly != null) CheckWindow(pool.Weekly, label, "7d", new[] { 5, 10 }, events);
-        else if (pool.WindowKind == "7d") CheckWindow(pool, label, "7d", new[] { 5, 10 }, events);
+        if (pool.Weekly != null) CheckWindow(pool.Weekly, label, "7d", new[] { 5, 10 }, readAtUtc, events);
+        else if (pool.WindowKind == "7d") CheckWindow(pool, label, "7d", new[] { 5, 10 }, readAtUtc, events);
     }
 
-    private bool AlreadyNotified(string key, DateTime? resetAtUtc)
+    private bool AlreadyNotified(string key, DateTime? resetAtUtc, DateTime readAtUtc)
     {
         foreach (var r in _records)
         {
             if (!string.Equals(r.Key, key, StringComparison.OrdinalIgnoreCase)) continue;
             if (resetAtUtc.HasValue && r.ResetAtUtc.HasValue)
             {
-                if (Math.Abs((resetAtUtc.Value - r.ResetAtUtc.Value).TotalMinutes) <= 25.0) return true;
+                // Same cycle unless the reset moved further than the countdown's display precision allows.
+                double slack = Math.Max(
+                    QuotaHistoryStore.ResetReadSlackMinutes(r.FiredAtUtc, r.ResetAtUtc.Value),
+                    QuotaHistoryStore.ResetReadSlackMinutes(readAtUtc, resetAtUtc.Value));
+                if (Math.Abs((resetAtUtc.Value - r.ResetAtUtc.Value).TotalMinutes) <= 25.0 + slack) return true;
             }
             else if (!resetAtUtc.HasValue && !r.ResetAtUtc.HasValue)
             {
@@ -370,7 +384,7 @@ internal sealed class MilestoneTracker
         return false;
     }
 
-    private void CheckWindow(PoolQuotaState st, string label, string winKind, int[] sortedAscThresholds, List<MilestoneAlertEvent> events)
+    private void CheckWindow(PoolQuotaState st, string label, string winKind, int[] sortedAscThresholds, DateTime readAtUtc, List<MilestoneAlertEvent> events)
     {
         if (st == null || st.Alert == QuotaAlertLevel.ResetPassed) return;
         foreach (int th in sortedAscThresholds)
@@ -378,7 +392,7 @@ internal sealed class MilestoneTracker
             if (st.RemainingPct <= th)
             {
                 string key = st.Pool + "|" + winKind + "|" + th;
-                if (AlreadyNotified(key, st.ResetAtUtc)) return;
+                if (AlreadyNotified(key, st.ResetAtUtc, readAtUtc)) return;
                 DateTime now = DateTime.UtcNow;
                 foreach (int higher in sortedAscThresholds)
                 {

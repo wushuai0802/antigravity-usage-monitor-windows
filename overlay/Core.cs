@@ -247,13 +247,15 @@ internal sealed class OverlaySettings
 
 internal static class QuotaEvaluator
 {
-    internal static PoolQuotaState Evaluate(string pool, double remainingPct, DateTime? resetAtUtc, DateTime nowUtc)
+    // knownWindow ("5h" / "7d") is the window named by the UI label. Without it the window is guessed from the time
+    // left until reset, which takes the last 6 hours of a weekly window for a 5h window.
+    internal static PoolQuotaState Evaluate(string pool, double remainingPct, DateTime? resetAtUtc, DateTime nowUtc, string knownWindow = null)
     {
         var state = new PoolQuotaState();
         state.Pool = pool;
         state.RemainingPct = Math.Max(0.0, Math.Min(100.0, remainingPct));
         state.ResetAtUtc = resetAtUtc;
-        state.WindowKind = "";
+        state.WindowKind = (knownWindow == "5h" || knownWindow == "7d") ? knownWindow : "";
         state.Alert = QuotaAlertLevel.None;
         state.AlertHint = "";
         state.CountdownText = (state.RemainingPct >= 99.9) ? "满额" : "";
@@ -283,9 +285,9 @@ internal static class QuotaEvaluator
         }
 
         state.CountdownText = MetricFormatter.FormatCountdown(delta);
-        if (delta.TotalHours > 6.0)
+        if (state.WindowKind == "") state.WindowKind = delta.TotalHours > 6.0 ? "7d" : "5h";
+        if (state.WindowKind == "7d")
         {
-            state.WindowKind = "7d";
             if (state.RemainingPct <= 5.0)
             {
                 state.Alert = QuotaAlertLevel.Critical7d;
@@ -294,7 +296,6 @@ internal static class QuotaEvaluator
         }
         else
         {
-            state.WindowKind = "5h";
             if (state.RemainingPct <= 10.0)
             {
                 state.Alert = QuotaAlertLevel.Warn5h;
@@ -308,8 +309,10 @@ internal static class QuotaEvaluator
 internal static class UiaQuotaParser
 {
     private static readonly Regex ExactPctRegex = new Regex(@"^\s*(\d{1,3}(?:\.\d+)?)\s*%(?:\s*(?:剩余|remaining|left))?\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    // Longer unit names come first: alternation stops at the first branch that fits, so with "h" ahead of "hours"
+    // "2 hours 43 minutes" stopped matching after "2 h" and lost the minutes.
     private static readonly Regex RelativeResetRegex = new Regex(
-        @"(?:(\d+)\s*(?:d|day|days|天))?\s*(?:(\d+)\s*(?:h|hr|hrs|hour|hours|小时))?\s*(?:(\d+)\s*(?:m|min|mins|minute|minutes|分钟|分))?",
+        @"(?:(\d+)\s*(?:days?|d|天))?\s*(?:(\d+)\s*(?:hours?|hrs?|h|小时))?\s*(?:(\d+)\s*(?:minutes?|mins?|m|分钟|分))?",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex ExactHeaderRegex = new Regex(
         @"^(模型额度|使用量|usage|model\s+quotas?|models?\s*&\s*(?:quota|usage))$",
@@ -370,8 +373,7 @@ internal static class UiaQuotaParser
             if (string.IsNullOrEmpty(currentPool) || string.IsNullOrEmpty(currentWindow) || !pendingPct.HasValue) return;
             // Strict gate 1 already verified exact standalone heading + pool + window labels;
             // commit percentage even when the UI omits a reset-time line (e.g. 100% full, 0% exhausted, or clipped).
-            PoolQuotaState st = QuotaEvaluator.Evaluate(currentPool, pendingPct.Value, pendingReset, nowUtc);
-            st.WindowKind = currentWindow;
+            PoolQuotaState st = QuotaEvaluator.Evaluate(currentPool, pendingPct.Value, pendingReset, nowUtc, currentWindow);
             if (currentWindow == "7d")
             {
                 if (currentPool == "gemini") g7 = st;
@@ -779,13 +781,13 @@ internal static class DualSlotStore
         if (fhMap != null)
         {
             double? pct = GetNullableDouble(fhMap, "remainingPct");
-            if (pct.HasValue) fh = QuotaEvaluator.Evaluate(pool, pct.Value, ParseUtc(GetStr(fhMap, "resetAt", "")), nowUtc);
+            if (pct.HasValue) fh = QuotaEvaluator.Evaluate(pool, pct.Value, ParseUtc(GetStr(fhMap, "resetAt", "")), nowUtc, "5h");
         }
         var wkMap = GetMap(pmap, "weekly");
         if (wkMap != null)
         {
             double? pct = GetNullableDouble(wkMap, "remainingPct");
-            if (pct.HasValue) wk = QuotaEvaluator.Evaluate(pool, pct.Value, ParseUtc(GetStr(wkMap, "resetAt", "")), nowUtc);
+            if (pct.HasValue) wk = QuotaEvaluator.Evaluate(pool, pct.Value, ParseUtc(GetStr(wkMap, "resetAt", "")), nowUtc, "7d");
         }
         if (fh != null || wk != null) return UiaQuotaParser.CombinePool(pool, fh, wk);
         double? singlePct = GetNullableDouble(pmap, "remainingPct");

@@ -25,6 +25,9 @@ internal static class OverlayTests
         TestBurnRateAndAccountSwitchBoundary();
         TestMilestoneDeduplication();
         TestAutoRefreshGuard();
+        TestMultiUnitResetCountdown();
+        TestHourPrecisionWeeklyCountdown();
+        TestWeeklyWindowNearReset();
         Console.WriteLine("C# OverlayTests passed: " + _passed + " assertions.");
         return 0;
     }
@@ -362,5 +365,102 @@ internal static class OverlayTests
         // Foreground >= 15s, idle >= 45s, burn >= 3M tokens and age >= 2m -> allowed
         Assert(AutoRefreshGuard.ShouldTrigger(true, true, 25.0, true, false, false, false, false, 50.0, 120.0, true, 3.0, 10, 3500000L),
             "Foreground >= 15s + idle >= 45s + >=3M token burn must allow auto quota refresh");
+    }
+
+    // Antigravity prints countdowns in their two largest units ("6 天 16 小时后刷新", "2 小时 43 分钟后刷新").
+    private static string CnCountdown(TimeSpan left)
+    {
+        if (left.Days > 0) return left.Days + " 天 " + left.Hours + " 小时后刷新";
+        if (left.Hours > 0) return left.Hours + " 小时 " + left.Minutes + " 分钟后刷新";
+        return Math.Max(1, left.Minutes) + " 分钟后刷新";
+    }
+
+    private static PoolQuotaState ReadGeminiModal(DateTime now, TimeSpan weeklyLeft, int weeklyPct, TimeSpan fiveHourLeft, int fiveHourPct)
+    {
+        var lines = new[]
+        {
+            "模型额度", "Gemini 模型",
+            "剩余每周限制", CnCountdown(weeklyLeft), weeklyPct + "%",
+            "剩余五小时限制", CnCountdown(fiveHourLeft), fiveHourPct + "%"
+        };
+        PoolQuotaState g, c;
+        Assert(UiaQuotaParser.TryParseFromLines(lines, now, out g, out c) && g != null, "Gemini quota modal must parse");
+        return g;
+    }
+
+    private static void TestMultiUnitResetCountdown()
+    {
+        var now = new DateTime(2026, 11, 24, 3, 0, 0, DateTimeKind.Utc);
+        Assert(UiaQuotaParser.TryParseResetTime("Resets in 2 hours 43 minutes", now) == now.AddHours(2).AddMinutes(43), "English hours + minutes countdown must keep the minutes");
+        Assert(UiaQuotaParser.TryParseResetTime("Refreshes in 6 days 16 hours", now) == now.AddDays(6).AddHours(16), "English days + hours countdown must keep the hours");
+        Assert(UiaQuotaParser.TryParseResetTime("Resets in 4 hrs 32 mins", now) == now.AddHours(4).AddMinutes(32), "Abbreviated hrs + mins countdown must keep both units");
+        Assert(UiaQuotaParser.TryParseResetTime("Resets in 5h 20m", now) == now.AddHours(5).AddMinutes(20), "Compact 5h 20m countdown must still parse");
+        Assert(UiaQuotaParser.TryParseResetTime("6 天 16 小时后刷新", now) == now.AddDays(6).AddHours(16), "Chinese days + hours countdown must still parse");
+    }
+
+    private static void TestHourPrecisionWeeklyCountdown()
+    {
+        // The weekly countdown is shown to the hour, so reads of the same reset drift by up to an hour.
+        // Reading it every 10 minutes must neither look like account switches nor repeat a milestone alert.
+        string tmp = Path.Combine(Path.GetTempPath(), "agy-precision-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var t0 = new DateTime(2026, 11, 24, 3, 0, 0, DateTimeKind.Utc);
+            DateTime weeklyReset = t0.AddDays(6).AddHours(16).AddMinutes(50);
+            DateTime fiveHourReset = t0.AddHours(4).AddMinutes(55);
+            QuotaSnapshot last = null;
+            for (int k = 0; k <= 24; k++)
+            {
+                DateTime t = t0.AddMinutes(10 * k);
+                last = new QuotaSnapshot { Source = "uia", UpdatedAtUtc = t, Gemini = ReadGeminiModal(t, weeklyReset - t, 80 - k / 3, fiveHourReset - t, 90 - k) };
+                QuotaHistoryStore.RecordSnapshot(tmp, last, t);
+            }
+            QuotaHistoryStore.EnrichBurnRates(tmp, last, t0.AddMinutes(240));
+            BurnRateEstimate weeklyBurn = last.Gemini.Weekly.BurnRate;
+            Assert(weeklyBurn != null && Math.Abs(weeklyBurn.PctPerHour - 2.0) < 0.2, "Hour-precision weekly countdown must keep one 7d burn segment (~2%/h)");
+
+            var tracker = new MilestoneTracker(tmp);
+            int alerts = 0;
+            foreach (int minutes in new[] { 0, 35, 70 })
+            {
+                DateTime t = t0.AddMinutes(minutes);
+                alerts += tracker.Evaluate(new QuotaSnapshot { UpdatedAtUtc = t, Gemini = ReadGeminiModal(t, weeklyReset - t, 9, fiveHourReset - t, 60) }).Count;
+            }
+            Assert(alerts == 1, "7d milestone alert must fire once per cycle despite the hour-precision countdown");
+
+            // A reset that moved further than the display precision allows is still a new cycle or another account.
+            var prev = new QuotaHistorySample { AtUtc = t0, RemainingPct = 60.0, ResetAtUtc = t0.AddDays(6).AddHours(16) };
+            Assert(QuotaHistoryStore.IsBoundaryTransition(prev, 55.0, t0.AddDays(6).AddHours(18)), "Weekly reset moved by 2h must still mark a boundary");
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+        }
+    }
+
+    private static void TestWeeklyWindowNearReset()
+    {
+        string tmp = Path.Combine(Path.GetTempPath(), "agy-weekly-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var now = new DateTime(2026, 11, 24, 3, 0, 0, DateTimeKind.Utc);
+            // Last hours of the weekly cycle: the weekly reset is less than 6h away, yet it is still the weekly window.
+            PoolQuotaState g = ReadGeminiModal(now, new TimeSpan(5, 20, 0), 4, new TimeSpan(2, 10, 0), 50);
+            Assert(g.Weekly.WindowKind == "7d" && g.Weekly.Alert == QuotaAlertLevel.Critical7d, "Weekly window under 6h before reset must keep 7d alert rules");
+            Assert(g.Alert == QuotaAlertLevel.Critical7d, "Pool headline must surface the critical weekly window");
+
+            var fullPopover = new[] { "使用量", "Claude 和 GPT 模型", "周限额", "100% 剩余", "5 小时限额", "100% 剩余" };
+            PoolQuotaState fg, fc;
+            Assert(UiaQuotaParser.TryParseFromLines(fullPopover, now, out fg, out fc) && fc != null, "Full Claude pool must parse");
+
+            DualSlotStore.WriteQuotaFromUia(tmp, g, fc, now);
+            var snap = DualSlotStore.LoadSnapshot(tmp, now);
+            Assert(snap.Quota.Gemini.Weekly.WindowKind == "7d" && snap.Quota.Gemini.Weekly.Alert == QuotaAlertLevel.Critical7d, "Reloaded weekly window under 6h before reset must stay 7d");
+            Assert(snap.Quota.Claude.FiveHour.WindowKind == "5h" && snap.Quota.Claude.Weekly.WindowKind == "7d", "Reloaded pools without reset lines must keep their window kinds");
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+        }
     }
 }

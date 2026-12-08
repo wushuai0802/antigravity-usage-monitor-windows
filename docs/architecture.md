@@ -102,7 +102,7 @@ Antigravity 2.0 (Electron UI on Windows)
 
 ### 3.3 窗口判定与预警阈值
 
-- 计算 `delta = resetAt - now`：
-  - `delta <= 0`：标记为“已重置”（`resetPassed = true`）；
-  - `0 < delta <= 6h`：判定为 **`5h` 窗口**；`remainingPct <= 10` 触发橙色预警（可切另一模型家族）；
-  - `delta > 6h`：判定为 **`7d` 窗口**；`remainingPct <= 5` 触发红色预警（建议准备切号）。
+- 窗口类型优先取界面标签（`fiveHour` / `weekly`，或 UIA 读到的「五小时 / 每周」限制）；只有单窗口来源（如 statusLine）才按 `delta = resetAt - now` 推断：`delta <= 6h` 判定为 **`5h` 窗口**，`delta > 6h` 判定为 **`7d` 窗口**。
+- `delta <= 0`：标记为“已重置”（`resetPassed = true`）；
+- **`5h` 窗口**：`remainingPct <= 10` 触发橙色预警（可切另一模型家族）；
+- **`7d` 窗口**：`remainingPct <= 5` 触发红色预警（建议准备切号）。
